@@ -790,10 +790,21 @@ class NixlConnectorScheduler:
         )
 
         if params is not None and params.get("do_remote_prefill"):
-            # Remote prefill: get all prompt blocks from remote.
+            # Remote prefill: get prompt blocks from remote.
             token_ids = request.prompt_token_ids or []
             actual = self._mamba_prefill_token_count(len(token_ids))
-            count = actual - num_computed_tokens
+
+            # Bidirectional multi-turn: the remote may only hold a subset of
+            # prompt tokens (e.g. decode node has KV for prior response
+            # tokens, not the full current prompt). The proxy communicates
+            # the exact count via `remote_num_tokens`. When unset, fall back
+            # to the legacy behavior assuming the remote has everything past
+            # num_computed_tokens.
+            remote_num_tokens = params.get("remote_num_tokens")
+            if remote_num_tokens is not None:
+                count = min(remote_num_tokens, actual - num_computed_tokens)
+            else:
+                count = actual - num_computed_tokens
             if count > 0:
                 return count, True
 
@@ -962,6 +973,38 @@ class NixlConnectorScheduler:
             self._reqs_need_recv[request.request_id] = (request, [])
             params["do_remote_prefill"] = False
             return False, None
+
+        # Bidirectional multi-turn: when a decode-side request finishes and
+        # the proxy has opted in with `report_decode_kv=True`, delay-free
+        # the blocks and publish them so the next-turn prefill instance can
+        # pull them back via RDMA instead of recomputing.
+        #
+        # This mirrors the existing producer-side delay-free mechanism (see
+        # the `do_remote_decode` path below): blocks are held until they are
+        # either read by a remote peer or the expiration timer fires.
+        if params.get("report_decode_kv"):
+            delay_free_blocks = any(len(group) > 0 for group in block_ids)
+            if delay_free_blocks:
+                logger.debug(
+                    "NIXLConnector request_finished(%s) holding decode-side "
+                    "KV blocks for %d seconds for next-turn prefill to fetch",
+                    request.request_id,
+                    envs.VLLM_NIXL_ABORT_REQUEST_TIMEOUT,
+                )
+                self._reqs_need_send[request.request_id] = (
+                    time.perf_counter() + envs.VLLM_NIXL_ABORT_REQUEST_TIMEOUT
+                )
+                block_ids = self.get_sw_clipped_blocks(block_ids)
+            return delay_free_blocks, dict(
+                do_remote_prefill=True,
+                do_remote_decode=False,
+                remote_block_ids=block_ids,
+                remote_engine_id=self.engine_id,
+                remote_request_id=request.request_id,
+                remote_host=self.side_channel_host,
+                remote_port=self.side_channel_port,
+                tp_size=self.vllm_config.parallel_config.tensor_parallel_size,
+            )
 
         if not params.get("do_remote_decode"):
             return False, None
